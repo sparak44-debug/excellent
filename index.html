@@ -1167,117 +1167,74 @@ function loadOrdersFromCloud(callback) {
   }
 }
 
-async function saveRepairToCloud(repairData) {
-  if (!db) return;
-  try {
-    await db.collection("ремонт").doc(String(repairData.code)).set(repairData, { merge: true });
-  } catch(e) {}
+let unsubscribeLedger = null;
+
+function normalizeLedgerDoc(doc) {
+  const d = doc.data() || {};
+  return {
+    id: String(d.id ?? doc.id),
+    date: d.date || d.дата || "",
+    name: d.name || d.имя || "",
+    phone: String(d.phone || d.телефон || ""),
+    address: d.address || d.адрес || "",
+    device: d.device || d.устройство || "",
+    work: d.work || d.работать || "",
+    price: Number(d.price ?? d.цена ?? 0)
+  };
 }
 
 async function saveLedgerToCloud(ledgerData) {
-  if (!db) return;
+  if (!db || !ledgerData) return;
+  const id = String(ledgerData.id || Date.now());
+  const payload = {
+    id,
+    date: ledgerData.date || "",
+    name: ledgerData.name || "",
+    phone: String(ledgerData.phone || ""),
+    address: ledgerData.address || "",
+    device: ledgerData.device || "",
+    work: ledgerData.work || "",
+    price: Number(ledgerData.price || 0)
+  };
   try {
-    const payload = {
-      id: ledgerData.id,
-      дата: ledgerData.date || "",
-      имя: ledgerData.name || "",
-      телефон: String(ledgerData.phone || ""),
-      адрес: ledgerData.address || "",
-      устройство: ledgerData.device || "",
-      работать: ledgerData.work || "",
-      цена: Number(ledgerData.price || 0)
-    };
-    await db.collection("реестр").doc(String(ledgerData.id)).set(payload, { merge: true });
-  } catch(e) {}
+    await db.collection("ledger").doc(id).set(payload, { merge: true });
+  } catch (e) {
+    console.error("saveLedgerToCloud:", e);
+    showToast("❌ Помилка запису в базу");
+  }
 }
 
-async function syncUserToCloud(user) {
-  if (!db || !user) return;
-  const docId = String(user.id || user.login || "").replace(/[\/]/g, "_");
-  if (!docId) return;
+async function saveRepairToCloud(repairData) {
+  if (!db || !repairData) return;
+  const code = String(repairData.code);
   try {
-    await db.collection("online_users").doc(docId).set(user, { merge: true });
-  } catch(e) {}
+    await db.collection("repairs").doc(code).set({ ...repairData, code }, { merge: true });
+  } catch (e) {
+    console.error("saveRepairToCloud:", e);
+  }
 }
 
-let isPullingCloud = false;
-async function pullCloudState(silent = true) {
-  if (!db || isPullingCloud) return;
-  isPullingCloud = true;
-  try {
-    const [regSnap, repSnap, usersSnap] = await Promise.all([
-      db.collection("реестр").get(),
-      db.collection("ремонт").get(),
-      db.collection("online_users").get().catch(() => null)
-    ]);
+function startLiveSync() {
+  if (!db || unsubscribeLedger) return;
+  unsubscribeLedger = db.collection("ledger").onSnapshot((snap) => {
+    const cloudList = [];
+    snap.forEach(doc => cloudList.push(normalizeLedgerDoc(doc)));
 
-    const cloudLedger = [];
-    regSnap.forEach(doc => {
-      const d = doc.data() || {};
-      cloudLedger.push({
-        id: d.id ?? doc.id,
-        date: d.дата || d.date || "",
-        name: d.имя || d.name || "",
-        phone: String(d.телефон || d.phone || ""),
-        address: d.адрес || d.address || "",
-        device: d.устройство || d.device || "",
-        work: d.работать || d.work || "",
-        price: Number(d.цена ?? d.price ?? 0)
-      });
-    });
-    if (cloudLedger.length) {
-      ledgerEntries = cloudLedger;
-      localStorage.setItem("excellent_ledger_db", JSON.stringify(ledgerEntries));
-    }
+    const map = new Map();
+    (ledgerEntries || []).forEach(x => map.set(String(x.id), { ...x, id: String(x.id) }));
+    cloudList.forEach(x => map.set(String(x.id), x));
 
-    const cloudRepairs = [];
-    repSnap.forEach(doc => {
-      const d = doc.data() || {};
-      cloudRepairs.push({ ...d, code: String(d.code ?? doc.id) });
-    });
-    if (cloudRepairs.length) {
-      allRepairs = cloudRepairs;
-      localStorage.setItem("excellent_repairs_db", JSON.stringify(allRepairs));
-    }
+    ledgerEntries = Array.from(map.values());
+    localStorage.setItem("excellent_ledger_db", JSON.stringify(ledgerEntries));
 
-    if (usersSnap && !usersSnap.empty) {
-      const byKey = new Map();
-      users.forEach(u => byKey.set(String(u.login || u.id), u));
-      usersSnap.forEach(doc => {
-        const u = doc.data() || {};
-        const key = String(u.login || u.id || doc.id);
-        byKey.set(key, { ...byKey.get(key), ...u, id: u.id ?? doc.id });
-      });
-      users = Array.from(byKey.values());
-      localStorage.setItem("matrix_users", JSON.stringify(users));
-
-      if (currentUser) {
-        const fresh = users.find(u => String(u.id) === String(currentUser.id) || u.login === currentUser.login);
-        if (fresh) {
-          currentUser = { ...currentUser, ...fresh };
-          localStorage.setItem("matrix_current_user", JSON.stringify(currentUser));
-        }
-      }
-    }
-
-    updateUI();
-    prefillRepairForm();
-    if (currentUser && document.getElementById("page-profile")?.classList.contains("active-page")) {
+    if (typeof renderLedger === "function") renderLedger();
+    if (typeof updateAdminStats === "function") updateAdminStats();
+    if (typeof currentUser !== "undefined" && currentUser && typeof renderProfile === "function") {
       renderProfile();
     }
-    if (localStorage.getItem("matrix_admin") === "true") {
-      updateClientSelect();
-      renderAdminRepairs();
-      renderLedger();
-      updateAdminStats();
-      updateAdminNotifications();
-    }
-    if (!silent) showToast("☁️ Дані синхронізовано");
-  } catch (e) {
-    console.log("Pull cloud error:", e);
-  } finally {
-    isPullingCloud = false;
-  }
+  }, (err) => {
+    console.error("onSnapshot ledger:", err);
+  });
 }
 
 function setTheme(theme) {
@@ -1564,8 +1521,12 @@ function addLedgerEntry() {
 
 function deleteLedgerEntry(id) {
   if (confirm('Видалити цей запис з обліку?')) {
-    ledgerEntries = ledgerEntries.filter(e => e.id !== id);
-    saveLedger();
+    const targetId = String(id);
+    ledgerEntries = ledgerEntries.filter(e => String(e.id) !== targetId);
+    localStorage.setItem('excellent_ledger_db', JSON.stringify(ledgerEntries));
+    if (db) {
+      db.collection("ledger").doc(targetId).delete().catch(e => console.error("deleteLedger:", e));
+    }
     renderLedger();
     showToast('🗑️ Запис видалено');
   }
@@ -2276,7 +2237,6 @@ users.push(newUser);
 localStorage.setItem('matrix_users', JSON.stringify(users));
 currentUser = newUser; 
 localStorage.setItem('matrix_current_user', JSON.stringify(currentUser));
-syncUserToCloud(currentUser);
 
 sendTelegramAlert(`👤 <b>Нова реєстрація на сайті!</b>\n📛 Ім'я: <b>${name}</b>\n🔑 Логін: <code>${login}</code>\n📱 Телефон: <code>${phone || 'не вказано'}</code>\n📍 Місто: ${city || 'не вказано'}`);
 
@@ -2328,7 +2288,6 @@ toggleAuthModal(false);
 updateUI();
 renderProfile();
 prefillRepairForm();
-pullCloudState(true);
 showToast('✅ Вхід виконано!'); 
 navigateTo('/profile');
 }
@@ -2577,7 +2536,6 @@ if (currentUser) {
     users[idx] = currentUser;
     localStorage.setItem('matrix_users', JSON.stringify(users));
     localStorage.setItem('matrix_current_user', JSON.stringify(currentUser));
-    syncUserToCloud(currentUser);
   }
   updateUI();
   prefillRepairForm();
@@ -3071,8 +3029,7 @@ document.addEventListener('DOMContentLoaded', () => {
     updateUI();
     prefillRepairForm();
     if (currentUser) renderProfile();
-    pullCloudState(true);
-    setInterval(() => pullCloudState(true), 20000);
+    startLiveSync();
   } catch(e) { console.error('Init error:', e); }
 });
 </script>
