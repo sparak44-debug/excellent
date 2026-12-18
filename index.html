@@ -1170,15 +1170,114 @@ function loadOrdersFromCloud(callback) {
 async function saveRepairToCloud(repairData) {
   if (!db) return;
   try {
-    await db.collection("repairs").doc(repairData.code.toString()).set(repairData);
+    await db.collection("ремонт").doc(String(repairData.code)).set(repairData, { merge: true });
   } catch(e) {}
 }
 
 async function saveLedgerToCloud(ledgerData) {
   if (!db) return;
   try {
-    await db.collection("ledger").doc(ledgerData.id.toString()).set(ledgerData);
+    const payload = {
+      id: ledgerData.id,
+      дата: ledgerData.date || "",
+      имя: ledgerData.name || "",
+      телефон: String(ledgerData.phone || ""),
+      адрес: ledgerData.address || "",
+      устройство: ledgerData.device || "",
+      работать: ledgerData.work || "",
+      цена: Number(ledgerData.price || 0)
+    };
+    await db.collection("реестр").doc(String(ledgerData.id)).set(payload, { merge: true });
   } catch(e) {}
+}
+
+async function syncUserToCloud(user) {
+  if (!db || !user) return;
+  const docId = String(user.id || user.login || "").replace(/[\/]/g, "_");
+  if (!docId) return;
+  try {
+    await db.collection("online_users").doc(docId).set(user, { merge: true });
+  } catch(e) {}
+}
+
+let isPullingCloud = false;
+async function pullCloudState(silent = true) {
+  if (!db || isPullingCloud) return;
+  isPullingCloud = true;
+  try {
+    const [regSnap, repSnap, usersSnap] = await Promise.all([
+      db.collection("реестр").get(),
+      db.collection("ремонт").get(),
+      db.collection("online_users").get().catch(() => null)
+    ]);
+
+    const cloudLedger = [];
+    regSnap.forEach(doc => {
+      const d = doc.data() || {};
+      cloudLedger.push({
+        id: d.id ?? doc.id,
+        date: d.дата || d.date || "",
+        name: d.имя || d.name || "",
+        phone: String(d.телефон || d.phone || ""),
+        address: d.адрес || d.address || "",
+        device: d.устройство || d.device || "",
+        work: d.работать || d.work || "",
+        price: Number(d.цена ?? d.price ?? 0)
+      });
+    });
+    if (cloudLedger.length) {
+      ledgerEntries = cloudLedger;
+      localStorage.setItem("excellent_ledger_db", JSON.stringify(ledgerEntries));
+    }
+
+    const cloudRepairs = [];
+    repSnap.forEach(doc => {
+      const d = doc.data() || {};
+      cloudRepairs.push({ ...d, code: String(d.code ?? doc.id) });
+    });
+    if (cloudRepairs.length) {
+      allRepairs = cloudRepairs;
+      localStorage.setItem("excellent_repairs_db", JSON.stringify(allRepairs));
+    }
+
+    if (usersSnap && !usersSnap.empty) {
+      const byKey = new Map();
+      users.forEach(u => byKey.set(String(u.login || u.id), u));
+      usersSnap.forEach(doc => {
+        const u = doc.data() || {};
+        const key = String(u.login || u.id || doc.id);
+        byKey.set(key, { ...byKey.get(key), ...u, id: u.id ?? doc.id });
+      });
+      users = Array.from(byKey.values());
+      localStorage.setItem("matrix_users", JSON.stringify(users));
+
+      if (currentUser) {
+        const fresh = users.find(u => String(u.id) === String(currentUser.id) || u.login === currentUser.login);
+        if (fresh) {
+          currentUser = { ...currentUser, ...fresh };
+          localStorage.setItem("matrix_current_user", JSON.stringify(currentUser));
+        }
+      }
+    }
+
+    updateUI();
+    prefillRepairForm();
+    if (currentUser && document.getElementById("page-profile")?.classList.contains("active-page")) {
+      renderProfile();
+    }
+    if (localStorage.getItem("matrix_admin") === "true") {
+      updateClientSelect();
+      renderAdminRepairs();
+      renderLedger();
+      updateAdminStats();
+      updateAdminNotifications();
+    }
+    if (!silent) showToast("☁️ Дані синхронізовано");
+  } catch (e) {
+    console.log("Pull cloud error:", e);
+  } finally {
+    isPullingCloud = false;
+  }
 }
 
 function setTheme(theme) {
@@ -2177,6 +2276,7 @@ users.push(newUser);
 localStorage.setItem('matrix_users', JSON.stringify(users));
 currentUser = newUser; 
 localStorage.setItem('matrix_current_user', JSON.stringify(currentUser));
+syncUserToCloud(currentUser);
 
 sendTelegramAlert(`👤 <b>Нова реєстрація на сайті!</b>\n📛 Ім'я: <b>${name}</b>\n🔑 Логін: <code>${login}</code>\n📱 Телефон: <code>${phone || 'не вказано'}</code>\n📍 Місто: ${city || 'не вказано'}`);
 
@@ -2228,6 +2328,7 @@ toggleAuthModal(false);
 updateUI();
 renderProfile();
 prefillRepairForm();
+pullCloudState(true);
 showToast('✅ Вхід виконано!'); 
 navigateTo('/profile');
 }
@@ -2476,6 +2577,7 @@ if (currentUser) {
     users[idx] = currentUser;
     localStorage.setItem('matrix_users', JSON.stringify(users));
     localStorage.setItem('matrix_current_user', JSON.stringify(currentUser));
+    syncUserToCloud(currentUser);
   }
   updateUI();
   prefillRepairForm();
@@ -2969,6 +3071,8 @@ document.addEventListener('DOMContentLoaded', () => {
     updateUI();
     prefillRepairForm();
     if (currentUser) renderProfile();
+    pullCloudState(true);
+    setInterval(() => pullCloudState(true), 20000);
   } catch(e) { console.error('Init error:', e); }
 });
 </script>
